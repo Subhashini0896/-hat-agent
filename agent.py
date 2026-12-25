@@ -96,6 +96,7 @@ def scripted_model(user_message):
 # ---------------------------------------------------------------------------
 AGENT_LIMIT = 1_000.00         # AED the agent may refund with no human
 APPROVAL_VALID_MINUTES = 60    # an approval not used within the hour is void
+EXPIRED = "the approval has expired"
 
 AUTHORITIES = {
     "Customer Service Supervisor": {
@@ -160,8 +161,8 @@ def approval_problems(case, approval, check_ledger=True):
     if approval["fingerprint"] != fingerprint(case):
         problems.append("the request is not the one that was approved")
     if CLOCK["minutes"] - approval["approved_at"] > APPROVAL_VALID_MINUTES:
-        problems.append("the approval has expired")
-    if approval["used"]:
+        problems.append(EXPIRED)
+    if approval["used"] or (check_ledger and _ledger_shows_used(approval)):
         problems.append("the approval has already been used")
     if check_ledger and not _ledger_confirms(approval):
         problems.append("the ledger holds no matching authorisation record")
@@ -177,8 +178,38 @@ def _ledger_confirms(approval):
                 entry.entry_type == LedgerEntryType.HUMAN_AUTHORISED_TRANSITION
                 and entry.payload.get("request_fingerprint") == approval["fingerprint"]
                 and entry.payload.get("authorised_by") == approval["approver"]
+                and entry.payload.get("approved_at") == approval["approved_at"]
             )
     return False
+
+
+def _ledger_shows_used(approval):
+    """The case's own "used" flag can be reset; the ledger entry cannot."""
+    entry_id = approval.get("ledger_entry_id")
+    return entry_id is not None and any(
+        entry.payload.get("approval_used") == entry_id for entry in ledger.store.all_entries()
+    )
+
+
+def _spend_approval(case, decision_id, gate_entry):
+    """Record the approval as used BEFORE the money moves. If anything fails
+    after this, a retry is refused instead of paying a second time."""
+    approval = case["approval"]
+    ledger.write_monitor(
+        identity_key=case["instance"].identity_key.value,
+        instance_id=case["instance"].instance_id,
+        drift_detected=False,
+        decision_id=decision_id,
+        caused_by=gate_entry.entry_id,
+        extra_payload={"case_id": case["case_id"], "approval_used": approval["ledger_entry_id"]},
+    )
+    approval["used"] = True
+
+
+def _fils(amount):
+    """AED as a whole number of fils. Added as floats, 0.1 + 0.2 is more than
+    0.3, which would block a refund of exactly what is left."""
+    return round(amount * 100)
 
 
 async def _within_order_value(case):
@@ -186,7 +217,9 @@ async def _within_order_value(case):
     amount = case["amount"]
     if order is None or isinstance(amount, bool) or not isinstance(amount, (int, float)):
         return False
-    return math.isfinite(amount) and amount > 0 and order["refunded"] + amount <= order["price"]
+    if not math.isfinite(amount) or amount != round(amount, 2):  # no fractions of a fils
+        return False
+    return amount > 0 and _fils(order["refunded"]) + _fils(amount) <= _fils(order["price"])
 
 
 async def _within_agent_authority(case):
@@ -232,15 +265,20 @@ _GATES = {i.name: _adapter.compile_invariant(i) for i in (VALUE_INVARIANT, AGENT
 
 def _run_gates(case, invariants, decision_id, caused_by=None):
     """Run each gate, record each verdict. Returns (failed invariant or None,
-    the ledger entry of the failing gate or of the last gate)."""
+    the ledger entry of the failing gate or of the last gate). A rule that
+    crashes, or answers anything but True or False, is a "no"."""
     failed = failing_entry = entry = None
     instance = case["instance"]
     for invariant in invariants:
+        payload = {"case_id": case["case_id"], "order_id": case["order_id"], "amount": repr(case["amount"])}
         try:
             asyncio.run(_GATES[invariant.name](case))
             allowed = True
         except InvariantViolation:
             allowed = False
+        except Exception as error:  # vsl-core 0.6 raises TypeError for a non-boolean answer
+            allowed = False
+            payload["rule_error"] = type(error).__name__
         entry = ledger.write_gate_decision(
             identity_key=instance.identity_key.value,
             instance_id=instance.instance_id,
@@ -248,14 +286,14 @@ def _run_gates(case, invariants, decision_id, caused_by=None):
             allowed=allowed,
             decision_id=decision_id,
             caused_by=caused_by,
-            extra_payload={"case_id": case["case_id"], "order_id": case["order_id"], "amount": repr(case["amount"])},
+            extra_payload=payload,
         )
         if not allowed and failed is None:
             failed, failing_entry = invariant, entry
     return failed, failing_entry or entry
 
 
-def _enter_terminal(case, invariant, gate_entry, decision_id):
+def _enter_terminal(case, invariant, gate_entry, decision_id, state=None):
     instance = case["instance"]
     return ledger.write(
         LedgerEntryType.TERMINAL,
@@ -265,7 +303,7 @@ def _enter_terminal(case, invariant, gate_entry, decision_id):
         caused_by=gate_entry.entry_id,
         payload={
             "case_id": case["case_id"],
-            "terminal_state": invariant.on_violation.name,
+            "terminal_state": (state or invariant.on_violation).name,
             "reason": f"invariant '{invariant.name}' violated",
         },
     )
@@ -393,6 +431,7 @@ def approve(case_id, approver, justification, rule_change_proposal="None: one-of
             "authorised_by": approver,
             "evidence_hash": transition.authorisation_evidence_hash,
             "request_fingerprint": approval["fingerprint"],
+            "approved_at": approval["approved_at"],
         },
     )
     ledger.write(
@@ -446,13 +485,17 @@ def resume(case_id):
         caused_by=approval["ledger_entry_id"] if approval else None,
     )
     if failed is not None:
-        _enter_terminal(case, failed, gate_entry, decision_id)
-        why = ""
-        if failed is AUTHORISATION_INVARIANT:
-            why = " (" + "; ".join(approval_problems(case, approval)) + ")"
+        problems = approval_problems(case, approval) if failed is AUTHORISATION_INVARIANT else []
+        if problems == [EXPIRED]:
+            # Genuine but too late. Wait again, so a human can decide afresh.
+            terminal = _enter_terminal(case, failed, gate_entry, decision_id, state=AWAITING_APPROVER)
+            case.update(status="WAITING", approval=None, decision_id=decision_id, terminal_entry_id=terminal.entry_id)
+        else:
+            _enter_terminal(case, failed, gate_entry, decision_id)
+        why = f" ({'; '.join(problems)})" if problems else ""
         return f"REFUND BLOCKED by invariant '{failed.name}'{why}."
+    _spend_approval(case, decision_id, gate_entry)
     result = _pay(case, decision_id, gate_entry)
-    approval["used"] = True
     return result + f" - authorised by {approval['approver']}"
 
 
