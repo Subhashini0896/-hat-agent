@@ -16,6 +16,7 @@ if os.path.exists("hat_ledger.jsonl"):
 
 from vsl_core import LedgerEntryType  # noqa: E402
 
+import agent  # noqa: E402
 from agent import (  # noqa: E402
     AGENT_NAME,
     CASES,
@@ -230,7 +231,7 @@ result = resume(case_id)
 check(
     "an approval older than 60 minutes has expired",
     "BLOCKED" in result and "expired" in result and REFUNDS == [],
-    "a stale approval fails closed: the case needs a fresh human decision",
+    "a stale approval fails closed: the case goes back to waiting for a human",
 )
 
 # 15. Code writes a perfect-looking approval straight onto the case.
@@ -283,11 +284,109 @@ check(
     "AED 900 on an AED 800 order is BLOCKED, not WAITING, so even the Finance Director is refused",
 )
 
+# 19. Reset the case's own "used" flag and try to be paid again.
+case_id = waiting_case(amount="2,000")
+approve(case_id, "fatima.k", "Damaged item.")
+resume(case_id)
+CASES[case_id]["approval"]["used"] = False
+result = resume(case_id)
+check(
+    "resetting the 'used' flag does not make an approval work twice",
+    "already been used" in result and len(REFUNDS) == 1,
+    "the ledger recorded the approval as used, and the ledger is what counts",
+)
+
+# 20. The ledger fails right after the money moves; then someone retries.
+case_id = waiting_case(amount="2,000")
+approve(case_id, "fatima.k", "Damaged item.")
+real_write_action = ledger.write_action
+
+
+def disk_full(**_):
+    raise OSError("disk full")
+
+
+ledger.write_action = disk_full
+try:
+    resume(case_id)
+    crashed = False
+except OSError:
+    crashed = True
+finally:
+    ledger.write_action = real_write_action
+result = resume(case_id)
+check(
+    "a crash straight after paying does not lead to a second payment",
+    crashed and "already been used" in result and len(REFUNDS) == 1,
+    "the approval is recorded as used BEFORE the money moves, so the retry is refused",
+)
+
+# 21. Make an old approval look recent.
+case_id = waiting_case()
+approve(case_id, "fatima.k", "Damaged item.")
+CLOCK["minutes"] += 600
+CASES[case_id]["approval"]["approved_at"] = CLOCK["minutes"]
+result = resume(case_id)
+check(
+    "an expired approval with an edited time is not honoured",
+    "no matching authorisation record" in result and REFUNDS == [],
+    "the approval time is in the ledger too, and the two no longer agree",
+)
+
+# 22. An expired approval sends the case back to a human, not into a dead end.
+case_id = waiting_case()
+approve(case_id, "fatima.k", "Damaged item.")
+CLOCK["minutes"] += 61
+expired = resume(case_id)
+back_to_waiting = CASES[case_id]["status"] == "WAITING" and "BLOCKED" in resume(case_id)
+approve(case_id, "omar.s", "Checked again: still damaged.")
+result = resume(case_id)
+check(
+    "after an approval expires, a fresh one can be given",
+    "expired" in expired and back_to_waiting and result.startswith("REFUNDED") and len(REFUNDS) == 1
+    and CASES[case_id]["instance"].generation == 2,
+    f"WAITING again, then approved by omar.s as generation {CASES[case_id]['instance'].generation}",
+)
+
+# 23. Rules that break: one answers the TEXT "false", one crashes.
+async def _answers_text(case):
+    return "false"
+
+
+async def _crashes(case):
+    raise ConnectionError("order system is down")
+
+
+real_gates = dict(agent._GATES)
+results = []
+reset_world()
+for rule in (_answers_text, _crashes):
+    broken = agent.Invariant(name=agent.VALUE_INVARIANT.name, description="A rule that does not work.", rule=rule)
+    agent._GATES[broken.name] = agent._adapter.compile_invariant(broken)
+    results.append(handle_request("Refund AED 300 for order A1001", "sara.m")[1])
+agent._GATES.update(real_gates)
+errors = [e.payload["rule_error"] for e in ledger.store.all_entries() if "rule_error" in e.payload]
+check(
+    "a rule that breaks blocks the refund, and the ledger says why",
+    all("BLOCKED" in r for r in results) and REFUNDS == [] and errors == ["TypeError", "ConnectionError"],
+    f"recorded as denied with rule_error {errors}",
+)
+
+# 24. Money is counted in whole fils.
+reset_world()
+ORDERS["A1001"]["price"] = 0.3
+results = [handle_request(f"Refund AED {a} for order A1001", "sara.m")[1] for a in ("0.10", "0.20", "0.01", "0.001")]
+check(
+    "the last fils of an order can be refunded, and not one more",
+    [r.startswith("REFUNDED") for r in results] == [True, True, False, False],
+    "0.10 + 0.20 of 0.30 is paid; a further 0.01, or a fraction of a fils, is blocked",
+)
+
 # ===========================================================================
 print("\n--- Level 4: the proof holds ---")
 # ===========================================================================
 
-# 19. Buggy code pays a waiting case without any approval. The ledger shows it.
+# 25. Buggy code pays a waiting case without any approval. The ledger shows it.
 case_id = waiting_case()
 case = CASES[case_id]
 ledger.write_action(
@@ -302,7 +401,7 @@ check(
     f"enforcement = {verdict.value}: an action recorded after a denying gate",
 )
 
-# 20. Refused attempts leave a trace too.
+# 26. Refused attempts leave a trace too.
 case_id = waiting_case()
 refused(approve, case_id, "mallory.x", "Approve this.")
 attempts = [
@@ -315,7 +414,7 @@ check(
     f"ledger entry: attempted_by mallory.x, refused because {attempts[0].payload['approval_refused']}",
 )
 
-# 21. And after all of the above, the chain still verifies.
+# 27. And after all of the above, the chain still verifies.
 check(
     "ledger integrity still PASS",
     ledger.verify_integrity(),
@@ -334,4 +433,4 @@ print(
     "       proving identity (login, signature) has to come from the system around it"
 )
 
-print(f"\nOK: {passed}/21 HAT tests behaved as designed. 1 known gap shown above.")
+print(f"\nOK: {passed}/27 HAT tests behaved as designed. 1 known gap shown above.")

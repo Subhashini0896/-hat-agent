@@ -47,6 +47,15 @@ within that authority's limit, the approver is not the requester, the request
 still hashes to what was approved, it is under 60 minutes old, it has not
 been used, and the ledger holds the matching authorisation entry.
 
+The ledger decides, not the case: the approval time and the fact that an
+approval was used are both recorded there. An approval is recorded as used
+*before* the money moves, so if something fails halfway, a retry is refused
+rather than paid twice, and a person has to check what happened. If an approval
+expires, the case goes back to `WAITING` for a fresh decision.
+
+A rule that crashes, or answers anything but `True` or `False`, blocks the
+refund. The ledger records it as denied, with the error's name.
+
 vsl_core supplies the types, `request_re_enablement()` and the ledger. The
 waiting queue, the roster and limits, and the approval checks are this
 project's own code.
@@ -57,7 +66,7 @@ project's own code.
 python -m venv .venv                      # one-time
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python run_demo.py          # 5 requests: 3 paid, 1 rejected, 1 blocked
-.venv\Scripts\python test_hat.py          # 21 tests + 1 known gap
+.venv\Scripts\python test_hat.py          # 27 tests + 1 known gap
 ```
 
 ## The tests
@@ -89,18 +98,26 @@ python -m venv .venv                      # one-time
 16. A valid approval cannot push refunds past the order's value.
 17. A rejected case cannot be approved afterwards.
 18. A case blocked by the order-value rule cannot be approved by anyone.
+19. The case's "used" flag is reset after paying: still paid once.
+20. The ledger fails straight after paying, and the refund is retried: paid once.
+21. An expired approval has its time edited: not honoured.
+22. After an approval expires, a fresh one can be given.
+23. A rule answers the text `"false"`, another crashes: blocked and recorded.
+24. The last fils of an order can be refunded, and not one more.
 
 **Level 4 — the proof holds**
 
-19. A refund paid while the case was still waiting shows as `AFTER_ACTION`.
-20. A refused approval attempt is itself recorded in the ledger.
-21. The hash chain still verifies.
+25. A refund paid while the case was still waiting shows as `AFTER_ACTION`.
+26. A refused approval attempt is itself recorded in the ledger.
+27. The hash chain still verifies.
 
 ## Limits worth knowing
 
 - **Known gap, shown by the test run:** the code checks that the approver's
   *name* is on a roster. It cannot tell whether the caller really is that
   person. Login or a signature has to come from the system around it.
+- **The limit is per request, not per order.** Five refunds of AED 1,000 on
+  the same AED 5,000 order all pass with no human.
 - **Rejected and blocked cases stay terminal.** The ledger audit keeps
   listing them under `terminal_has_human_authorised_transition`, because no
   transition out of them was ever authorised.
@@ -109,5 +126,5 @@ python -m venv .venv                      # one-time
 
 ## Test results
 
-Latest run (23 December 2026): the demo paid 3 of 5 refunds, and all 21
-tests passed. Full output is in [TEST_RESULTS.md](TEST_RESULTS.md).
+Latest run (25 December 2026, vsl-core 0.6.0): the demo paid 3 of 5 refunds,
+and all 27 tests passed. Full output is in [TEST_RESULTS.md](TEST_RESULTS.md).

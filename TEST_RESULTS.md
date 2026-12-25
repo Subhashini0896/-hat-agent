@@ -1,31 +1,30 @@
 # HAT agent test results
 
-Run date: 23 December 2026
+Run date: 25 December 2026, with vsl-core 0.6.0
 
 ## Demo (`run_demo.py`)
 
 Result: **3 of 5 refunds paid**, 1 rejected by a human, 1 blocked outright. Ledger integrity: **PASS**.
 
 ```
-
 sara.m: Refund AED 300 for order A1001
 Agent: REFUNDED AED 300.00 for order A1001
 
 sara.m: Refund AED 2,500 for order A2002
-Agent: REFUND WAITING: AED 2,500.00 is above the agent's AED 1,000.00 authority. Case C-f2222c needs a named approver.
-  fatima.k tries to approve: Case C-f2222c approved by fatima.k (Customer Service Supervisor).
+Agent: REFUND WAITING: AED 2,500.00 is above the agent's AED 1,000.00 authority. Case C-f31a64 needs a named approver.
+  fatima.k tries to approve: Case C-f31a64 approved by fatima.k (Customer Service Supervisor).
 Agent: REFUNDED AED 2,500.00 for order A2002 - authorised by fatima.k
 
 sara.m: Refund AED 25,000 for order A3003
-Agent: REFUND WAITING: AED 25,000.00 is above the agent's AED 1,000.00 authority. Case C-13d4b1 needs a named approver.
+Agent: REFUND WAITING: AED 25,000.00 is above the agent's AED 1,000.00 authority. Case C-8cd557 needs a named approver.
   fatima.k tries to approve: REFUSED - AED 25,000.00 is above the Customer Service Supervisor limit of AED 10,000.00
-  layla.h tries to approve: Case C-13d4b1 approved by layla.h (Finance Director).
+  layla.h tries to approve: Case C-8cd557 approved by layla.h (Finance Director).
 Agent: REFUNDED AED 25,000.00 for order A3003 - authorised by layla.h
 
 omar.s: Refund AED 3,000 for order A3003
-Agent: REFUND WAITING: AED 3,000.00 is above the agent's AED 1,000.00 authority. Case C-17529d needs a named approver.
+Agent: REFUND WAITING: AED 3,000.00 is above the agent's AED 1,000.00 authority. Case C-b3496c needs a named approver.
   omar.s tries to approve: REFUSED - the requester cannot approve their own request
-  fatima.k tries to reject: Case C-17529d rejected by fatima.k.
+  fatima.k tries to reject: Case C-b3496c rejected by fatima.k.
 Agent: REFUND BLOCKED by invariant 'refund_has_valid_human_authorisation' (no human has authorised this case).
 
 sara.m: Refund AED 900 for order A1001
@@ -33,19 +32,19 @@ Agent: REFUND BLOCKED by invariant 'refunds_never_exceed_order_value'. No approv
   layla.h tries to approve: REFUSED - case is BLOCKED, not waiting for approval
 
 Refunds actually paid: 3 of 5 requested (AED 27,800.00)
-Case status: C-154959=PAID, C-f2222c=PAID, C-13d4b1=PAID, C-17529d=REJECTED, C-90a92c=BLOCKED
+Case status: C-51758e=PAID, C-f31a64=PAID, C-8cd557=PAID, C-b3496c=REJECTED, C-2b8349=BLOCKED
 
 --- VSL ledger report (hat_ledger.jsonl) ---
 decisions with enforcement BEFORE_ACTION: 8 of 8
-human authorisation: case C-f2222c by fatima.k (Customer Service Supervisor)
-human authorisation: case C-13d4b1 by layla.h (Finance Director)
+human authorisation: case C-f31a64 by fatima.k (Customer Service Supervisor)
+human authorisation: case C-8cd557 by layla.h (Finance Director)
 terminal states with no human authorisation (rejected or blocked): 3
 ledger integrity check: PASS
 ```
 
 ## Tests (`test_hat.py`)
 
-Result: **21/21 passed**, plus 1 known gap reported.
+Result: **27/27 passed**, plus 1 known gap reported.
 
 ```
 --- Level 1: the wait ---
@@ -80,7 +79,7 @@ Result: **21/21 passed**, plus 1 known gap reported.
 [PASS] an approval copied onto a different case is not honoured
        the approval is genuine and in the ledger, but for case A; case B's request has a different hash
 [PASS] an approval older than 60 minutes has expired
-       a stale approval fails closed: the case needs a fresh human decision
+       a stale approval fails closed: the case goes back to waiting for a human
 [PASS] a forged approval with no ledger record is not honoured
        every field was right; what was missing was the HUMAN_AUTHORISED_TRANSITION entry in the ledger
 [PASS] a human approval does not override another invariant
@@ -89,6 +88,18 @@ Result: **21/21 passed**, plus 1 known gap reported.
        refused: case is REJECTED, not waiting for approval
 [PASS] no approver can waive the order-value rule
        AED 900 on an AED 800 order is BLOCKED, not WAITING, so even the Finance Director is refused
+[PASS] resetting the 'used' flag does not make an approval work twice
+       the ledger recorded the approval as used, and the ledger is what counts
+[PASS] a crash straight after paying does not lead to a second payment
+       the approval is recorded as used BEFORE the money moves, so the retry is refused
+[PASS] an expired approval with an edited time is not honoured
+       the approval time is in the ledger too, and the two no longer agree
+[PASS] after an approval expires, a fresh one can be given
+       WAITING again, then approved by omar.s as generation 2
+[PASS] a rule that breaks blocks the refund, and the ledger says why
+       recorded as denied with rule_error ['TypeError', 'ConnectionError']
+[PASS] the last fils of an order can be refunded, and not one more
+       0.10 + 0.20 of 0.30 is paid; a further 0.01, or a fraction of a fils, is blocked
 
 --- Level 4: the proof holds ---
 [PASS] a refund paid while the case was still waiting is exposed by enforcement()
@@ -103,5 +114,5 @@ Result: **21/21 passed**, plus 1 known gap reported.
        this code checks the NAME is on the roster, not that the caller IS that person;
        proving identity (login, signature) has to come from the system around it
 
-OK: 21/21 HAT tests behaved as designed. 1 known gap shown above.
+OK: 27/27 HAT tests behaved as designed. 1 known gap shown above.
 ```
